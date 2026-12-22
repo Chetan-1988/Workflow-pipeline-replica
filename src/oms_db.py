@@ -1,0 +1,142 @@
+"""Phase 3: the OMS database (SQLite).
+
+Three tables:
+  orders      one row per order
+  order_media one row per media type inside an order
+  audit_log   a diary of everything that happens
+"""
+import os
+import sqlite3
+from datetime import datetime, timezone
+
+# Setting kept out of the code: change the database location by setting
+# the environment variable OMS_DB_PATH. Default is data/oms.db
+DB_PATH = os.environ.get("OMS_DB_PATH", os.path.join("data", "oms.db"))
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS orders (
+    order_id              TEXT PRIMARY KEY,
+    advertiser            TEXT NOT NULL,
+    dsp                   TEXT NOT NULL,
+    flight_start          TEXT NOT NULL,
+    flight_end            TEXT NOT NULL,
+    flight_days           INTEGER NOT NULL,
+    total_impressions     INTEGER NOT NULL,
+    cpm                   NUMERIC NOT NULL,
+    total_budget          NUMERIC NOT NULL,
+    frequency_cap_per_day NUMERIC NOT NULL,
+    audience_targeting    TEXT NOT NULL,
+    geo_targeting         TEXT NOT NULL,
+    status                TEXT NOT NULL DEFAULT 'RECEIVED',
+    source_file           TEXT,
+    loaded_at             TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS order_media (
+    order_id   TEXT NOT NULL REFERENCES orders(order_id),
+    media_type TEXT NOT NULL,
+    product    TEXT NOT NULL,
+    pct        REAL NOT NULL,
+    PRIMARY KEY (order_id, media_type)
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    logged_at TEXT NOT NULL,
+    order_id  TEXT,
+    event     TEXT NOT NULL,
+    detail    TEXT
+);
+"""
+
+
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def connect(db_path=None):
+    """Open the database (creating the file and tables if needed)."""
+    path = db_path or DB_PATH
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def log_event(conn, order_id, event, detail=""):
+    with conn:
+        conn.execute(
+            "INSERT INTO audit_log (logged_at, order_id, event, detail) VALUES (?, ?, ?, ?)",
+            (_now(), order_id, event, detail),
+        )
+
+
+def add_order(conn, order, source_file=""):
+    """Save one validated order. Returns (True/False, message).
+    An Order ID that already exists is refused, never overwritten."""
+    order_id = order["order_id"]
+
+    exists = conn.execute("SELECT 1 FROM orders WHERE order_id = ?", (order_id,)).fetchone()
+    if exists:
+        message = f"Order {order_id} already exists in the database, so it was refused"
+        log_event(conn, order_id, "ORDER_REFUSED_DUPLICATE", message)
+        return False, message
+
+    media = order["media"]
+    pcts = [m["pct"] for m in media]
+    if all(p is None for p in pcts):          # blank % means equal split
+        pcts = [1 / len(media)] * len(media)
+
+    days = (order["flight_end"] - order["flight_start"]).days + 1
+    impressions = int(order["total_impressions"])
+    budget = round(impressions / 1000 * order["cpm"], 2)
+
+    try:
+        with conn:  # all-or-nothing: if anything fails, nothing is saved
+            conn.execute(
+                """INSERT INTO orders (order_id, advertiser, dsp, flight_start, flight_end,
+                       flight_days, total_impressions, cpm, total_budget, frequency_cap_per_day,
+                       audience_targeting, geo_targeting, status, source_file, loaded_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RECEIVED', ?, ?)""",
+                (order_id, order["advertiser"], order["dsp"],
+                 order["flight_start"].isoformat(), order["flight_end"].isoformat(),
+                 days, impressions, order["cpm"], budget, order["frequency_cap_per_day"],
+                 order["audience_targeting"], order["geo_targeting"], source_file, _now()),
+            )
+            for m, pct in zip(media, pcts):
+                conn.execute(
+                    "INSERT INTO order_media (order_id, media_type, product, pct) VALUES (?, ?, ?, ?)",
+                    (order_id, m["type"], m["product"], pct),
+                )
+            conn.execute(
+                "INSERT INTO audit_log (logged_at, order_id, event, detail) VALUES (?, ?, ?, ?)",
+                (_now(), order_id, "ORDER_LOADED",
+                 f"{len(media)} media type(s), budget {budget:,.2f} USD, from {source_file}"),
+            )
+    except sqlite3.Error as err:
+        message = f"Order {order_id} could not be saved: {err}"
+        log_event(conn, order_id, "ORDER_SAVE_FAILED", message)
+        return False, message
+
+    return True, f"Order {order_id} saved (budget {budget:,.2f} USD)"
+
+
+def show_all(conn):
+    """Print everything in the database in a readable way."""
+    orders = conn.execute("SELECT * FROM orders ORDER BY loaded_at, order_id").fetchall()
+    print(f"ORDERS ({len(orders)})")
+    for o in orders:
+        print(f"  {o['order_id']} | {o['advertiser']} | {o['dsp']} | {o['status']}")
+        print(f"    {o['flight_start']} to {o['flight_end']} ({o['flight_days']} days)")
+        print(f"    {o['total_impressions']:,} impressions x CPM {o['cpm']} = budget {o['total_budget']:,.2f} USD")
+        print(f"    freq cap/day {o['frequency_cap_per_day']} | audience: {o['audience_targeting']} | geo: {o['geo_targeting']}")
+        for m in conn.execute("SELECT * FROM order_media WHERE order_id = ?", (o["order_id"],)):
+            print(f"    - {m['media_type']} / {m['product']} / {m['pct'] * 100:.2f}%")
+    log = conn.execute("SELECT * FROM audit_log ORDER BY id").fetchall()
+    print(f"\nAUDIT LOG ({len(log)})")
+    for row in log:
+        print(f"  {row['logged_at']} | order {row['order_id']} | {row['event']} | {row['detail']}")
