@@ -47,11 +47,64 @@ CREATE TABLE IF NOT EXISTS audit_log (
     event     TEXT NOT NULL,
     detail    TEXT
 );
+
+CREATE TABLE IF NOT EXISTS publishers (
+    name       TEXT PRIMARY KEY,
+    deal_id    TEXT NOT NULL,
+    active     INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS line_items (
+    line_item_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id              TEXT NOT NULL REFERENCES orders(order_id),
+    name                  TEXT NOT NULL UNIQUE,
+    media_type            TEXT NOT NULL,
+    product               TEXT NOT NULL,
+    variant               TEXT NOT NULL,
+    publisher             TEXT,
+    deal_id               TEXT,
+    audience_targeting    TEXT,
+    frequency_cap_per_day NUMERIC NOT NULL,
+    impressions           INTEGER NOT NULL,
+    budget                NUMERIC NOT NULL,
+    daily_impressions     NUMERIC NOT NULL,
+    daily_budget          NUMERIC NOT NULL,
+    flight_start          TEXT NOT NULL,
+    flight_end            TEXT NOT NULL,
+    status                TEXT NOT NULL DEFAULT 'READY',
+    dsp_line_item_id      TEXT,
+    created_at            TEXT NOT NULL
+);
 """
 
 
 def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+
+# Starting list for product 2 (Standard). Stored in the database table
+# "publishers", so it can be changed later without touching the code.
+# The deal IDs are made-up placeholders.
+DEFAULT_PUBLISHERS = [
+    ("Netflix", "DEAL-NETFLIX-001"),
+    ("Hulu", "DEAL-HULU-001"),
+    ("Fubo", "DEAL-FUBO-001"),
+    ("Philo", "DEAL-PHILO-001"),
+]
+
+
+def _seed_publishers(conn):
+    """Fill the publishers table the first time only."""
+    count = conn.execute("SELECT COUNT(*) FROM publishers").fetchone()[0]
+    if count == 0:
+        with conn:
+            for position, (name, deal_id) in enumerate(DEFAULT_PUBLISHERS, start=1):
+                conn.execute(
+                    "INSERT INTO publishers (name, deal_id, active, sort_order) VALUES (?, ?, 1, ?)",
+                    (name, deal_id, position),
+                )
 
 
 def connect(db_path=None):
@@ -64,6 +117,7 @@ def connect(db_path=None):
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    _seed_publishers(conn)
     return conn
 
 
