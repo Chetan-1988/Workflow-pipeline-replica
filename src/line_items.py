@@ -1,11 +1,14 @@
-"""Phase 4: turn each saved order into DSP line items.
+"""Turn each saved order into campaigns and line items.
+
+Structure:  order -> one campaign per media type -> line items
 
 Rules (copied from the Excel template, plus the publisher rule):
-  OpenExchange -> 2 line items per media type, 50/50, same frequency cap:
+  OpenExchange -> 2 line items in the campaign, 50/50, same frequency cap:
                   _NoAudience (no targeting) and _WithAudience (order's audience)
   Standard     -> 1 line item per active publisher (Netflix, Hulu, Fubo, Philo),
                   equal split, each with its own deal ID, no audience targeting
-  Name         -> Advertiser_OrderID_Product_Media_DSP + suffix
+  Names        -> Campaign: Advertiser_OrderID_Product_Media_DSP
+                  Line item: campaign name + suffix
   Budget       -> impressions / 1000 x CPM
 Totals always match the order exactly: any rounding leftover goes to the
 last line item.
@@ -19,7 +22,7 @@ OPENEXCHANGE_VARIANTS = [("NoAudience", False), ("WithAudience", True)]
 
 
 class LineItemError(Exception):
-    """Raised when line items cannot be built or fail a check."""
+    """Raised when campaigns or line items cannot be built or fail a check."""
 
 
 def _money(value):
@@ -39,20 +42,25 @@ def _allocate_media(total, shares):
     return amounts
 
 
-def build_line_items(order, media_rows, publishers):
-    """Pure calculation (no database). Returns a list of line item dicts."""
+def build_campaigns(order, media_rows, publishers):
+    """Pure calculation (no database). Returns a list of campaign dicts,
+    each holding its line items."""
     days = order["flight_days"]
     cpm = Decimal(str(order["cpm"]))
     total_budget = _money(str(order["total_budget"]))
     media_amounts = _allocate_media(order["total_impressions"], [m["pct"] for m in media_rows])
 
-    items = []
+    campaigns = []
     for m, m_imps in zip(media_rows, media_amounts):
         base = f"{order['advertiser']}_{order['order_id']}_{m['product']}_{m['media_type']}_{order['dsp']}"
+        campaign = {
+            "name": base, "media_type": m["media_type"], "product": m["product"],
+            "share_pct": m["pct"], "impressions": m_imps, "line_items": [],
+        }
 
         if m["product"] == "OpenExchange":
             for (suffix, uses_audience), imps in zip(OPENEXCHANGE_VARIANTS, _split_equal(m_imps, 2)):
-                items.append({
+                campaign["line_items"].append({
                     "name": f"{base}_{suffix}", "media_type": m["media_type"], "product": m["product"],
                     "variant": suffix, "publisher": None, "deal_id": None,
                     "audience_targeting": order["audience_targeting"] if uses_audience else None,
@@ -62,7 +70,7 @@ def build_line_items(order, media_rows, publishers):
             if not publishers:
                 raise LineItemError("Standard product needs at least one active publisher, but none are set up")
             for pub, imps in zip(publishers, _split_equal(m_imps, len(publishers))):
-                items.append({
+                campaign["line_items"].append({
                     "name": f"{base}_{pub['name']}", "media_type": m["media_type"], "product": m["product"],
                     "variant": "Publisher", "publisher": pub["name"], "deal_id": pub["deal_id"],
                     "audience_targeting": None,
@@ -70,10 +78,12 @@ def build_line_items(order, media_rows, publishers):
                 })
         else:
             raise LineItemError(f"Unknown product '{m['product']}'")
+        campaigns.append(campaign)
 
+    all_items = [item for c in campaigns for item in c["line_items"]]
     running = Decimal("0")
-    for index, item in enumerate(items):
-        if index < len(items) - 1:
+    for index, item in enumerate(all_items):
+        if index < len(all_items) - 1:
             budget = _money(Decimal(item["impressions"]) / 1000 * cpm)
             running += budget
         else:
@@ -84,33 +94,38 @@ def build_line_items(order, media_rows, publishers):
         item["frequency_cap_per_day"] = order["frequency_cap_per_day"]
         item["flight_start"] = order["flight_start"]
         item["flight_end"] = order["flight_end"]
-    return items
+
+    for c in campaigns:
+        c["budget"] = sum(item["budget"] for item in c["line_items"])
+    return campaigns
 
 
-def check_totals(order, items):
+def check_totals(order, campaigns):
     """QA checks, like the QA tab in your Excel template."""
-    if not items:
-        raise LineItemError("No line items were produced")
+    items = [item for c in campaigns for item in c["line_items"]]
+    if not campaigns or not items:
+        raise LineItemError("No campaigns or line items were produced")
     if sum(i["impressions"] for i in items) != order["total_impressions"]:
         raise LineItemError("Line item impressions do not add up to the order total")
     if sum(i["budget"] for i in items) != _money(str(order["total_budget"])):
         raise LineItemError("Line item budgets do not add up to the order total")
-    names = [i["name"] for i in items]
+    names = [c["name"] for c in campaigns] + [i["name"] for i in items]
     if len(set(names)) != len(names):
-        raise LineItemError("Duplicate line item names were produced")
+        raise LineItemError("Duplicate campaign or line item names were produced")
     if any(i["impressions"] <= 0 for i in items):
         raise LineItemError("A line item has zero impressions (order is too small to split)")
 
 
 def create_line_items(conn, order_id):
-    """Create and save the line items for one order. Returns (True/False, message)."""
+    """Create and save the campaigns and line items for one order.
+    Returns (True/False, message)."""
     order = conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
     if order is None:
         return False, f"Order {order_id} not found"
 
-    existing = conn.execute("SELECT COUNT(*) FROM line_items WHERE order_id = ?", (order_id,)).fetchone()[0]
+    existing = conn.execute("SELECT COUNT(*) FROM campaigns WHERE order_id = ?", (order_id,)).fetchone()[0]
     if existing or order["status"] != "RECEIVED":
-        message = f"Order {order_id} already has status {order['status']}, so line items were not created again"
+        message = f"Order {order_id} already has status {order['status']}, so campaigns were not created again"
         oms_db.log_event(conn, order_id, "LINE_ITEMS_REFUSED", message)
         return False, message
 
@@ -122,58 +137,80 @@ def create_line_items(conn, order_id):
     ).fetchall()
 
     try:
-        items = build_line_items(order, media_rows, publishers)
-        check_totals(order, items)
+        campaigns = build_campaigns(order, media_rows, publishers)
+        check_totals(order, campaigns)
+        item_count = sum(len(c["line_items"]) for c in campaigns)
         with conn:  # all-or-nothing
-            for it in items:
-                conn.execute(
-                    """INSERT INTO line_items (order_id, name, media_type, product, variant, publisher,
-                           deal_id, audience_targeting, frequency_cap_per_day, impressions, budget,
-                           daily_impressions, daily_budget, flight_start, flight_end, status, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'READY', ?)""",
-                    (order_id, it["name"], it["media_type"], it["product"], it["variant"], it["publisher"],
-                     it["deal_id"], it["audience_targeting"], it["frequency_cap_per_day"], it["impressions"],
-                     float(it["budget"]), it["daily_impressions"], float(it["daily_budget"]),
-                     it["flight_start"], it["flight_end"], oms_db._now()),
+            for c in campaigns:
+                cursor = conn.execute(
+                    """INSERT INTO campaigns (order_id, name, media_type, product, share_pct, impressions,
+                           budget, status, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 'READY', ?)""",
+                    (order_id, c["name"], c["media_type"], c["product"], c["share_pct"],
+                     c["impressions"], float(c["budget"]), oms_db._now()),
                 )
+                campaign_pk = cursor.lastrowid
+                for it in c["line_items"]:
+                    conn.execute(
+                        """INSERT INTO line_items (order_id, campaign_pk, name, media_type, product, variant,
+                               publisher, deal_id, audience_targeting, frequency_cap_per_day, impressions,
+                               budget, daily_impressions, daily_budget, flight_start, flight_end, status,
+                               created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'READY', ?)""",
+                        (order_id, campaign_pk, it["name"], it["media_type"], it["product"], it["variant"],
+                         it["publisher"], it["deal_id"], it["audience_targeting"], it["frequency_cap_per_day"],
+                         it["impressions"], float(it["budget"]), it["daily_impressions"],
+                         float(it["daily_budget"]), it["flight_start"], it["flight_end"], oms_db._now()),
+                    )
             conn.execute("UPDATE orders SET status = 'LINE_ITEMS_CREATED' WHERE order_id = ?", (order_id,))
             conn.execute(
                 "INSERT INTO audit_log (logged_at, order_id, event, detail) VALUES (?, ?, ?, ?)",
-                (oms_db._now(), order_id, "LINE_ITEMS_CREATED", f"{len(items)} line item(s) created"),
+                (oms_db._now(), order_id, "LINE_ITEMS_CREATED",
+                 f"{len(campaigns)} campaign(s) and {item_count} line item(s) created"),
             )
     except (LineItemError, oms_db.sqlite3.Error) as err:
-        message = f"Order {order_id}: line items not created. {err}"
+        message = f"Order {order_id}: campaigns not created. {err}"
         oms_db.log_event(conn, order_id, "LINE_ITEMS_FAILED", message)
         return False, message
 
-    return True, f"Order {order_id}: {len(items)} line item(s) created"
+    return True, f"Order {order_id}: {len(campaigns)} campaign(s) and {item_count} line item(s) created"
 
 
 def show_line_items(conn, order_id=None):
-    """Print line items (for one order, or for all orders)."""
-    query = "SELECT * FROM line_items"
+    """Print campaigns and their line items (for one order, or for all orders)."""
+    query = "SELECT * FROM campaigns"
     params = ()
     if order_id:
         query += " WHERE order_id = ?"
         params = (order_id,)
-    rows = conn.execute(query + " ORDER BY line_item_id", params).fetchall()
-    print(f"LINE ITEMS ({len(rows)})")
-    for r in rows:
-        extras = []
-        if r["audience_targeting"]:
-            extras.append(f"audience: {r['audience_targeting']}")
-        if r["deal_id"]:
-            extras.append(f"deal: {r['deal_id']}")
-        extra_text = (" | " + " | ".join(extras)) if extras else ""
-        print(f"  {r['name']}")
-        print(f"      {r['impressions']:,} impressions | {float(r['budget']):,.2f} USD | "
-              f"freq cap {r['frequency_cap_per_day']}/day{extra_text}")
-    print(f"  TOTAL: {sum(r['impressions'] for r in rows):,} impressions | "
-          f"{sum(float(r['budget']) for r in rows):,.2f} USD")
+    campaigns = conn.execute(query + " ORDER BY campaign_pk", params).fetchall()
+    total_imps, total_budget, count = 0, 0.0, 0
+    print(f"CAMPAIGNS ({len(campaigns)})")
+    for c in campaigns:
+        print(f"  CAMPAIGN {c['name']}")
+        print(f"      {c['media_type']} / {c['product']} | {c['impressions']:,} impressions | {float(c['budget']):,.2f} USD")
+        for r in conn.execute("SELECT * FROM line_items WHERE campaign_pk = ? ORDER BY line_item_id", (c["campaign_pk"],)):
+            extras = []
+            if r["audience_targeting"]:
+                extras.append(f"audience: {r['audience_targeting']}")
+            if r["deal_id"]:
+                extras.append(f"deal: {r['deal_id']}")
+            extra_text = (" | " + " | ".join(extras)) if extras else ""
+            print(f"        - {r['name']}")
+            print(f"            {r['impressions']:,} impressions | {float(r['budget']):,.2f} USD | "
+                  f"freq cap {r['frequency_cap_per_day']}/day{extra_text}")
+            total_imps += r["impressions"]
+            total_budget += float(r["budget"])
+            count += 1
+    print(f"  TOTAL: {count} line items | {total_imps:,} impressions | {total_budget:,.2f} USD")
 
 
 if __name__ == "__main__":
-    connection = oms_db.connect()
+    try:
+        connection = oms_db.connect()
+    except oms_db.SchemaOutOfDate as err:
+        print(f"ERROR: {err}")
+        sys.exit(1)
     if len(sys.argv) > 1 and sys.argv[1] == "--show":
         show_line_items(connection)
         sys.exit(0)

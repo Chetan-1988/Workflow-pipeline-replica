@@ -1,9 +1,13 @@
-"""Phase 3: the OMS database (SQLite).
+"""The OMS database (SQLite).
 
-Three tables:
-  orders      one row per order
-  order_media one row per media type inside an order
-  audit_log   a diary of everything that happens
+Tables:
+  orders       one row per order
+  order_media  one row per media type inside an order
+  publishers   publishers used by the Standard product (with deal IDs)
+  campaigns    one campaign per media type of an order
+  line_items   the line items inside each campaign
+  dsp_pushes   which orders were pushed to the DSP
+  audit_log    a diary of everything that happens
 """
 import os
 import sqlite3
@@ -12,6 +16,11 @@ from datetime import datetime, timezone
 # Setting kept out of the code: change the database location by setting
 # the environment variable OMS_DB_PATH. Default is data/oms.db
 DB_PATH = os.environ.get("OMS_DB_PATH", os.path.join("data", "oms.db"))
+
+
+class SchemaOutOfDate(Exception):
+    """The database file was made by an older version of the project."""
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
@@ -40,14 +49,6 @@ CREATE TABLE IF NOT EXISTS order_media (
     PRIMARY KEY (order_id, media_type)
 );
 
-CREATE TABLE IF NOT EXISTS audit_log (
-    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    logged_at TEXT NOT NULL,
-    order_id  TEXT,
-    event     TEXT NOT NULL,
-    detail    TEXT
-);
-
 CREATE TABLE IF NOT EXISTS publishers (
     name       TEXT PRIMARY KEY,
     deal_id    TEXT NOT NULL,
@@ -55,9 +56,24 @@ CREATE TABLE IF NOT EXISTS publishers (
     sort_order INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS campaigns (
+    campaign_pk     INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id        TEXT NOT NULL REFERENCES orders(order_id),
+    name            TEXT NOT NULL UNIQUE,
+    media_type      TEXT NOT NULL,
+    product         TEXT NOT NULL,
+    share_pct       REAL NOT NULL,
+    impressions     INTEGER NOT NULL,
+    budget          NUMERIC NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'READY',
+    dsp_campaign_id TEXT,
+    created_at      TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS line_items (
     line_item_id          INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id              TEXT NOT NULL REFERENCES orders(order_id),
+    campaign_pk           INTEGER NOT NULL REFERENCES campaigns(campaign_pk),
     name                  TEXT NOT NULL UNIQUE,
     media_type            TEXT NOT NULL,
     product               TEXT NOT NULL,
@@ -76,13 +92,21 @@ CREATE TABLE IF NOT EXISTS line_items (
     dsp_line_item_id      TEXT,
     created_at            TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS dsp_pushes (
+    order_id          TEXT PRIMARY KEY REFERENCES orders(order_id),
+    dsp_advertiser_id TEXT NOT NULL,
+    pushed_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    logged_at TEXT NOT NULL,
+    order_id  TEXT,
+    event     TEXT NOT NULL,
+    detail    TEXT
+);
 """
-
-
-def _now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-
 
 # Starting list for product 2 (Standard). Stored in the database table
 # "publishers", so it can be changed later without touching the code.
@@ -107,6 +131,25 @@ def _seed_publishers(conn):
                 )
 
 
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _check_schema(conn, path):
+    """Stop with a clear message if the file comes from an older version."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'line_items'"
+    ).fetchone()
+    if exists:
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(line_items)")]
+        if "campaign_pk" not in columns:
+            conn.close()
+            raise SchemaOutOfDate(
+                f"The database file {path} was made by an older version of the project. "
+                f"Close all pages, delete that file (and data\\dsp.db), then run again."
+            )
+
+
 def connect(db_path=None):
     """Open the database (creating the file and tables if needed)."""
     path = db_path or DB_PATH
@@ -116,6 +159,7 @@ def connect(db_path=None):
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    _check_schema(conn, path)
     conn.executescript(SCHEMA)
     _seed_publishers(conn)
     return conn
@@ -180,7 +224,7 @@ def add_order(conn, order, source_file=""):
 
 
 def show_all(conn):
-    """Print everything in the database in a readable way."""
+    """Print the orders and the audit log in a readable way."""
     orders = conn.execute("SELECT * FROM orders ORDER BY loaded_at, order_id").fetchall()
     print(f"ORDERS ({len(orders)})")
     for o in orders:
@@ -188,7 +232,7 @@ def show_all(conn):
         print(f"    {o['flight_start']} to {o['flight_end']} ({o['flight_days']} days)")
         print(f"    {o['total_impressions']:,} impressions x CPM {o['cpm']} = budget {o['total_budget']:,.2f} USD")
         print(f"    freq cap/day {o['frequency_cap_per_day']} | audience: {o['audience_targeting']} | geo: {o['geo_targeting']}")
-        for m in conn.execute("SELECT * FROM order_media WHERE order_id = ?", (o["order_id"],)):
+        for m in conn.execute("SELECT * FROM order_media WHERE order_id = ? ORDER BY rowid", (o["order_id"],)):
             print(f"    - {m['media_type']} / {m['product']} / {m['pct'] * 100:.2f}%")
     log = conn.execute("SELECT * FROM audit_log ORDER BY id").fetchall()
     print(f"\nAUDIT LOG ({len(log)})")
