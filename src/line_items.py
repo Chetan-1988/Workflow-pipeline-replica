@@ -151,16 +151,15 @@ def create_line_items(conn, order_id):
     try:
         campaigns = build_campaigns(order, media_rows, publishers, oms_db.product_types(conn))
         caps = dict(conn.execute("SELECT product, frequency_cap FROM product_settings").fetchall())
-        for c in campaigns:  # a product cap, if set, replaces the order's cap
-            if caps.get(c["product"]):
-                for it in c["line_items"]:
-                    it["frequency_cap_per_day"] = caps[c["product"]]
         audiences = dict(conn.execute("SELECT product, audience FROM product_settings").fetchall())
-        for c in campaigns:  # OpenExchange keeps its _NoAudience line item untargeted
-            if audiences.get(c["product"]):
-                for it in c["line_items"]:
-                    if it["variant"] != "NoAudience":
-                        it["audience_targeting"] = audiences[c["product"]]
+        for c in campaigns:  # the order wins; product settings only fill what is empty
+            for it in c["line_items"]:
+                if not order["frequency_cap_per_day"]:
+                    if not caps.get(c["product"]):
+                        raise LineItemError(f"Frequency cap is empty on the order and on product {c['product']}")
+                    it["frequency_cap_per_day"] = caps[c["product"]]
+                if it["variant"] != "NoAudience":  # stays untargeted
+                    it["audience_targeting"] = order["audience_targeting"] or audiences.get(c["product"])
         check_totals(order, campaigns)
         item_count = sum(len(c["line_items"]) for c in campaigns)
         with conn:  # all-or-nothing

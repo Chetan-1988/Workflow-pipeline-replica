@@ -304,8 +304,8 @@ ORDER_BODY = """
   <div><div class="k">Total impressions</div><div class="v">{{ o.total_impressions|num }}</div></div>
   <div><div class="k">CPM (USD)</div><div class="v">{{ o.cpm|money }}</div></div>
   <div><div class="k">Total budget (USD)</div><div class="v">{{ o.total_budget|money }}</div></div>
-  <div><div class="k">Frequency cap per day</div><div class="v">{{ o.frequency_cap_per_day }}</div></div>
-  <div><div class="k">Audience targeting</div><div class="v">{{ o.audience_targeting }}</div></div>
+  <div><div class="k">Frequency cap per day</div><div class="v">{{ o.frequency_cap_per_day or "From the product" }}</div></div>
+  <div><div class="k">Audience targeting</div><div class="v">{{ o.audience_targeting or "From the product" }}</div></div>
   <div><div class="k">Geo targeting</div><div class="v">{{ o.geo_targeting }}</div></div>
   <div><div class="k">Source</div><div class="v">{{ o.source_file or '-' }}</div></div>
   <div><div class="k">Loaded</div><div class="v">{{ o.loaded_at }}</div></div>
@@ -375,7 +375,7 @@ PRODUCTS_BODY = """
   <tbody>
   {% for name, (kind, about) in products.items() %}
   <tr><td><a href="/products/{{ name }}"><b>{{ name }}</b></a></td><td>{{ about }}</td>
-      <td>{{ caps.get(name) or "From the order" }}</td>
+      <td>{{ caps.get(name) or "None set" }}</td>
       <td><form method="post" action="/products/{{ name }}/delete" onsubmit="return confirm('Delete {{ name }}?')"><button type="submit">Delete</button></form></td></tr>
   {% endfor %}
   </tbody></table></div></div>
@@ -393,11 +393,11 @@ PRODUCT_BODY = """
 <form method="post" action="/products/{{ product }}">
 <div class="card"><h3>Frequency cap</h3>
   <div class="pad">Impressions per person per day, applied to each line item.
-    Leave empty to use the cap on the order.<br><br>
+    Used only when the order has no cap.<br><br>
     <input name="frequency_cap" type="number" min="1" step="1" value="{{ cap or '' }}" placeholder="e.g. 5"></div></div>
 <div class="card"><h3>Audience targeting</h3>
-  <div class="pad">{% if ptype == "Standard" %}Applied to every publisher line item. Leave empty for no audience targeting.
-    {% else %}Applied to the _WithAudience line item only. Leave empty to use the audience on the order.{% endif %}<br><br>
+  <div class="pad">{% if ptype == "Standard" %}Applied to every publisher line item. Used only when the order has no audience.
+    {% else %}Applied to the _WithAudience line item only. Used only when the order has no audience.{% endif %}<br><br>
     <input name="audience" size="50" maxlength="200" value="{{ audience or '' }}" placeholder="e.g. Adults 25-54, sports fans"></div></div>
 {% if ptype == "Standard" %}
 <div class="card"><h3>Publishers</h3>

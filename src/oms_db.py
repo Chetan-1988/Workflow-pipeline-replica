@@ -264,8 +264,8 @@ def add_order(conn, order, source_file=""):
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RECEIVED', ?, ?)""",
                 (order_id, order["advertiser"], order["dsp"],
                  order["flight_start"].isoformat(), order["flight_end"].isoformat(),
-                 days, impressions, order["cpm"], budget, order["frequency_cap_per_day"],
-                 order["audience_targeting"], order["geo_targeting"], source_file, _now()),
+                 days, impressions, order["cpm"], budget, order["frequency_cap_per_day"] or 0,  # 0 = left empty
+                 order["audience_targeting"] or "", order["geo_targeting"], source_file, _now()),
             )
             for m, pct in zip(media, pcts):
                 conn.execute(

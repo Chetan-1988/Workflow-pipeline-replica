@@ -27,7 +27,6 @@ def validate_order(order, products=PRODUCTS):
         ("order_id", "Order ID"),
         ("advertiser", "Advertiser Name"),
         ("dsp", "DSP Platform"),
-        ("audience_targeting", "Audience Targeting"),
         ("geo_targeting", "Geo Targeting"),
     ]
     for key, label in required_text:
@@ -59,7 +58,8 @@ def validate_order(order, products=PRODUCTS):
     for key, label in (("cpm", "CPM (USD)"), ("frequency_cap_per_day", "Frequency Cap Per Day")):
         value = order[key]
         if value is None:
-            errors.append(f"{label} is missing")
+            if key != "frequency_cap_per_day":  # may come from the product
+                errors.append(f"{label} is missing")
         elif not _is_number(value):
             errors.append(f"{label} '{value}' is not a number")
         elif value <= 0:
