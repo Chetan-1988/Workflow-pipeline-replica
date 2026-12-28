@@ -369,9 +369,51 @@ CAMPAIGN_BODY = """
 
 PRODUCTS_BODY = """
 <h2>Products</h2>
-<p class="lead">The products an order can use, and the rules that turn each one into line items.
-  Creating and editing products is the next step.</p>
+<p class="lead">Click a product name to change its settings.</p>
+<div class="card"><div class="table-wrap"><table>
+  <thead><tr><th>Product</th><th>Line items</th><th>Frequency cap per day</th></tr></thead>
+  <tbody>
+  {% for name, about in products.items() %}
+  <tr><td><a href="/products/{{ name }}"><b>{{ name }}</b></a></td><td>{{ about }}</td>
+      <td>{{ caps.get(name) or "From the order" }}</td></tr>
+  {% endfor %}
+  </tbody></table></div></div>
+"""
 
+PRODUCT_BODY = """
+<h2>{{ product }}</h2>
+<p class="lead">{{ about }}. Changes are for new orders only.</p>
+<form method="post" action="/products/{{ product }}">
+<div class="card"><h3>Frequency cap</h3>
+  <div class="pad">Impressions per person per day, applied to each line item.
+    Leave empty to use the cap on the order.<br><br>
+    <input name="frequency_cap" type="number" min="1" step="1" value="{{ cap or '' }}" placeholder="e.g. 5"></div></div>
+<div class="card"><h3>Audience targeting</h3>
+  <div class="pad">{% if product == "Standard" %}Applied to every publisher line item. Leave empty for no audience targeting.
+    {% else %}Applied to the _WithAudience line item only. Leave empty to use the audience on the order.{% endif %}<br><br>
+    <input name="audience" size="50" maxlength="200" value="{{ audience or '' }}" placeholder="e.g. Adults 25-54, sports fans"></div></div>
+{% if product == "Standard" %}
+<div class="card"><h3>Publishers</h3>
+  <div class="pad">Leave every Share % empty for an equal split, or fill all active ones so they total 100.
+    Leave CPM empty to use the order CPM. <b>Share % and CPM are used in the calculation from Part 3.</b></div>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Publisher</th><th>Deal ID</th><th>Share %</th><th>CPM (USD)</th><th>Active</th></tr></thead>
+    <tbody>
+    {% for p in publishers %}
+    <tr><td><b>{{ p.name }}</b><input type="hidden" name="name" value="{{ p.name }}"></td>
+        <td><input name="deal_id" value="{{ p.deal_id }}" required></td>
+        <td><input name="pct" type="number" min="0.01" max="100" step="0.01" value="{{ p.pct if p.pct is not none else '' }}"></td>
+        <td><input name="cpm" type="number" min="0.01" step="0.01" value="{{ p.cpm if p.cpm is not none else '' }}"></td>
+        <td><input type="checkbox" name="active" value="{{ p.name }}" {% if p.active %}checked{% endif %}></td></tr>
+    {% endfor %}
+    <tr><td><input name="new_name" placeholder="New publisher"></td>
+        <td><input name="new_deal_id" placeholder="Deal ID"></td>
+        <td><input name="new_pct" type="number" min="0.01" max="100" step="0.01"></td>
+        <td><input name="new_cpm" type="number" min="0.01" step="0.01"></td>
+        <td><input type="checkbox" name="new_active" checked></td></tr>
+    </tbody></table></div>
+</div>
+{% else %}
 <div class="card"><h3>OpenExchange</h3><div class="table-wrap"><table>
   <thead><tr><th>Line item</th><th class="num">Share of the campaign</th><th>Audience targeting</th><th>Frequency cap</th></tr></thead>
   <tbody>
@@ -379,17 +421,9 @@ PRODUCTS_BODY = """
     <tr><td>_WithAudience</td><td class="num">50%</td><td>The order's audience</td><td>Same on both line items</td></tr>
   </tbody></table></div></div>
 
-<div class="card"><h3>Standard</h3>
-  <div class="pad">One line item per active publisher, equal split, each with its own deal ID. No audience targeting.</div>
-  <div class="table-wrap"><table>
-    <thead><tr><th>Publisher</th><th>Deal ID</th><th class="num">Share of the campaign</th><th>Active</th></tr></thead>
-    <tbody>
-    {% for p in publishers %}
-    <tr><td><b>{{ p.name }}</b></td><td class="id">{{ p.deal_id }}</td>
-        <td class="num">{% if p.active %}{{ '%.2f'|format(100 / active_count) }}%{% else %}-{% endif %}</td>
-        <td>{{ 'Yes' if p.active else 'No' }}</td></tr>
-    {% endfor %}
-    </tbody></table></div></div>
+{% endif %}
+<button class="push" type="submit">Save changes</button>
+</form>
 """
 
 SEARCH_BODY = """
@@ -525,13 +559,109 @@ def campaign_page(campaign_pk):
     return page(CAMPAIGN_BODY, crumbs=crumbs, page_title="Campaign", c=campaign, o=order, items=items)
 
 
+def _optional_number(text, label, maximum=None):
+    """Empty means not set. Otherwise a number above 0."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        raise ValueError(f"{label} must be a number")
+    if not 0 < value < float("inf") or (maximum and value > maximum):
+        raise ValueError(f"{label} must be above 0" + (f" and at most {maximum}" if maximum else ""))
+    return value
+
+
+PRODUCTS = {
+    "OpenExchange": "2 line items, 50/50: without and with audience",
+    "Standard": "1 line item per active publisher",
+}
+
+
+def _read_frequency_cap(text):
+    """Empty means use the order's cap. Otherwise a whole number, 1 or more."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    if not text.isdecimal() or int(text) < 1:
+        raise ValueError("Frequency cap must be a whole number, 1 or more")
+    return int(text)
+
+
+def _read_publisher_form(form):
+    """Turn the Products form into rows, or raise ValueError with the reason."""
+    active = set(form.getlist("active"))
+    raw = [(n, d, p, c, n in active) for n, d, p, c in zip(
+        form.getlist("name"), form.getlist("deal_id"), form.getlist("pct"), form.getlist("cpm"))]
+    new_name = form.get("new_name", "").strip()
+    if new_name:
+        if not new_name.isalnum():
+            raise ValueError("Publisher name can use letters and numbers only, without spaces")
+        if new_name.lower() in {r[0].lower() for r in raw}:
+            raise ValueError(f"Publisher {new_name} already exists")
+        raw.append((new_name, form.get("new_deal_id", ""), form.get("new_pct", ""),
+                    form.get("new_cpm", ""), "new_active" in form))
+
+    rows = [(name, deal.strip(), _optional_number(pct, f"{name} share %", 100),
+             _optional_number(cpm, f"{name} CPM"), is_active)
+            for name, deal, pct, cpm, is_active in raw]
+    if any(not r[1] for r in rows):
+        raise ValueError("Every publisher needs a deal ID")
+    shares = [r[2] for r in rows if r[4]]
+    if not shares:
+        raise ValueError("At least one publisher must be active")
+    if any(x is not None for x in shares):
+        if any(x is None for x in shares):
+            raise ValueError("Fill Share % for every active publisher, or leave all of them empty")
+        if abs(sum(shares) - 100) > 0.001:
+            raise ValueError(f"Active shares must total 100, but they total {sum(shares):g}")
+    return rows
+
+
 @app.get("/products")
 def products_page():
     conn = oms_db.connect()
-    publishers = conn.execute("SELECT * FROM publishers ORDER BY sort_order").fetchall()
-    active_count = max(1, sum(1 for p in publishers if p["active"]))
+    caps = dict(conn.execute("SELECT product, frequency_cap FROM product_settings").fetchall())
     return page(PRODUCTS_BODY, nav="prod", page_title="Products", crumbs=[("Products", None)],
-                publishers=publishers, active_count=active_count)
+                products=PRODUCTS, caps=caps)
+
+
+@app.get("/products/<product>")
+def product_page(product):
+    if product not in PRODUCTS:
+        return page(NOT_FOUND_BODY, nav="prod", what="Product", page_title="Not found", status=404)
+    conn = oms_db.connect()
+    publishers = conn.execute("SELECT * FROM publishers ORDER BY sort_order").fetchall()
+    row = conn.execute("SELECT frequency_cap, audience FROM product_settings WHERE product = ?", (product,)).fetchone()
+    return page(PRODUCT_BODY, nav="prod", page_title=product,
+                crumbs=[("Products", "/products"), (product, None)], product=product,
+                about=PRODUCTS[product], cap=row[0] if row else None, audience=row[1] if row else None, publishers=publishers)
+
+
+@app.post("/products/<product>")
+def save_product(product):
+    if product not in PRODUCTS:
+        return redirect("/products")
+    here = f"/products/{product}"
+    try:
+        cap = _read_frequency_cap(request.form.get("frequency_cap"))
+        rows = _read_publisher_form(request.form) if product == "Standard" else []
+    except ValueError as err:
+        return _redirect_back(here, f"Not saved. {err}", "err")
+    conn = oms_db.connect()
+    with conn:  # all-or-nothing
+        conn.execute("INSERT OR REPLACE INTO product_settings (product, frequency_cap, audience) VALUES (?, ?, ?)",
+                     (product, cap, request.form.get("audience", "").strip() or None))
+        for position, (name, deal, pct, cpm, is_active) in enumerate(rows, start=1):
+            conn.execute(
+                """INSERT INTO publishers (name, deal_id, active, sort_order, pct, cpm)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(name) DO UPDATE SET deal_id = excluded.deal_id,
+                       active = excluded.active, pct = excluded.pct, cpm = excluded.cpm""",
+                (name, deal, int(is_active), position, pct, cpm))
+    oms_db.log_event(conn, None, "PRODUCT_SAVED", f"{product} saved, frequency cap {cap or 'from order'}")
+    return _redirect_back(here, f"{product} saved", "ok")
 
 
 @app.get("/search")

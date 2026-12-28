@@ -58,6 +58,12 @@ CREATE TABLE IF NOT EXISTS publishers (
     cpm        REAL
 );
 
+CREATE TABLE IF NOT EXISTS product_settings (
+    product       TEXT PRIMARY KEY,
+    frequency_cap INTEGER,
+    audience      TEXT
+);
+
 CREATE TABLE IF NOT EXISTS campaigns (
     campaign_pk     INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id        TEXT NOT NULL REFERENCES orders(order_id),
@@ -143,6 +149,13 @@ def _add_publisher_columns(conn):
                 conn.execute(f"ALTER TABLE publishers ADD COLUMN {column} REAL")
 
 
+def _add_audience_column(conn):
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(product_settings)")]
+    if "audience" not in columns:
+        with conn:
+            conn.execute("ALTER TABLE product_settings ADD COLUMN audience TEXT")
+
+
 def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
@@ -174,6 +187,7 @@ def connect(db_path=None):
     _check_schema(conn, path)
     conn.executescript(SCHEMA)
     _add_publisher_columns(conn)
+    _add_audience_column(conn)
     _seed_publishers(conn)
     return conn
 

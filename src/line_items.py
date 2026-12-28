@@ -138,6 +138,17 @@ def create_line_items(conn, order_id):
 
     try:
         campaigns = build_campaigns(order, media_rows, publishers)
+        caps = dict(conn.execute("SELECT product, frequency_cap FROM product_settings").fetchall())
+        for c in campaigns:  # a product cap, if set, replaces the order's cap
+            if caps.get(c["product"]):
+                for it in c["line_items"]:
+                    it["frequency_cap_per_day"] = caps[c["product"]]
+        audiences = dict(conn.execute("SELECT product, audience FROM product_settings").fetchall())
+        for c in campaigns:  # OpenExchange keeps its _NoAudience line item untargeted
+            if audiences.get(c["product"]):
+                for it in c["line_items"]:
+                    if it["variant"] != "NoAudience":
+                        it["audience_targeting"] = audiences[c["product"]]
         check_totals(order, campaigns)
         item_count = sum(len(c["line_items"]) for c in campaigns)
         with conn:  # all-or-nothing
