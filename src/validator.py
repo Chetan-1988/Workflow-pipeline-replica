@@ -18,7 +18,7 @@ def _is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def validate_order(order):
+def validate_order(order, products=PRODUCTS):
     """Return a list of error messages for one order (empty list = good)."""
     errors = []
 
@@ -84,8 +84,8 @@ def validate_order(order):
 
         if not m["product"]:
             errors.append(f"Media {slot} Product is missing")
-        elif m["product"] not in PRODUCTS:
-            errors.append(f"Media {slot} Product '{m['product']}' is not one of {sorted(PRODUCTS)}")
+        elif m["product"] not in products:
+            errors.append(f"Media {slot} Product '{m['product']}' is not one of {sorted(products)}")
 
     # --- percentages: all blank (equal split) or all filled and totalling 100% ---
     if media:
@@ -105,7 +105,7 @@ def validate_order(order):
     return errors
 
 
-def validate_orders(orders):
+def validate_orders(orders, products=PRODUCTS):
     """Validate all orders. Returns (valid_orders, errors).
     Each error is a dict: excel_row, order_id, message."""
     errors = []
@@ -118,7 +118,7 @@ def validate_orders(orders):
             id_rows.setdefault(o["order_id"], []).append(o["excel_row"])
 
     for o in orders:
-        messages = validate_order(o)
+        messages = validate_order(o, products)
         rows = id_rows.get(o["order_id"], [])
         if len(rows) > 1:
             messages.append(f"Order ID '{o['order_id']}' appears more than once (rows {rows})")

@@ -42,7 +42,7 @@ def _allocate_media(total, shares):
     return amounts
 
 
-def build_campaigns(order, media_rows, publishers):
+def build_campaigns(order, media_rows, all_publishers, types):
     """Pure calculation (no database). Returns a list of campaign dicts,
     each holding its line items."""
     days = order["flight_days"]
@@ -58,7 +58,9 @@ def build_campaigns(order, media_rows, publishers):
             "share_pct": m["pct"], "impressions": m_imps, "line_items": [],
         }
 
-        if m["product"] == "OpenExchange":
+        kind = types.get(m["product"])
+        publishers = [p for p in all_publishers if p["product"] == m["product"]]
+        if kind == "OpenExchange":
             for (suffix, uses_audience), imps in zip(OPENEXCHANGE_VARIANTS, _split_equal(m_imps, 2)):
                 campaign["line_items"].append({
                     "name": f"{base}_{suffix}", "media_type": m["media_type"], "product": m["product"],
@@ -66,9 +68,9 @@ def build_campaigns(order, media_rows, publishers):
                     "audience_targeting": order["audience_targeting"] if uses_audience else None,
                     "impressions": imps,
                 })
-        elif m["product"] == "Standard":
+        elif kind == "Standard":
             if not publishers:
-                raise LineItemError("Standard product needs at least one active publisher, but none are set up")
+                raise LineItemError(f"{m['product']} needs at least one active publisher, but none are set up")
             if publishers[0]["pct"] is None:
                 splits = _split_equal(m_imps, len(publishers))
             else:  # the Share % set on the Products page
@@ -143,11 +145,11 @@ def create_line_items(conn, order_id):
         "SELECT media_type, product, pct FROM order_media WHERE order_id = ? ORDER BY rowid", (order_id,)
     ).fetchall()
     publishers = conn.execute(
-        "SELECT name, deal_id, pct, cpm FROM publishers WHERE active = 1 ORDER BY sort_order"
+        "SELECT product, name, deal_id, pct, cpm FROM publishers WHERE active = 1 ORDER BY sort_order"
     ).fetchall()
 
     try:
-        campaigns = build_campaigns(order, media_rows, publishers)
+        campaigns = build_campaigns(order, media_rows, publishers, oms_db.product_types(conn))
         caps = dict(conn.execute("SELECT product, frequency_cap FROM product_settings").fetchall())
         for c in campaigns:  # a product cap, if set, replaces the order's cap
             if caps.get(c["product"]):

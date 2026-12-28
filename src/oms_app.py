@@ -6,7 +6,7 @@ Pages (http://localhost:5002)
   /orders                  all orders (push buttons, "Push all ready orders")
   /orders/<id>             one order: details, campaigns, audit log, push
   /campaigns/<id>          the line items inside one campaign
-  /products                the products and their rules (read-only for now)
+  /products                the products and their rules (add, edit, delete)
   /search?q=...            search everything (names and IDs)
 API
   POST /api/orders         send orders in as JSON (the AOS page will use this)
@@ -371,13 +371,20 @@ PRODUCTS_BODY = """
 <h2>Products</h2>
 <p class="lead">Click a product name to change its settings.</p>
 <div class="card"><div class="table-wrap"><table>
-  <thead><tr><th>Product</th><th>Line items</th><th>Frequency cap per day</th></tr></thead>
+  <thead><tr><th>Product</th><th>Line items</th><th>Frequency cap per day</th><th></th></tr></thead>
   <tbody>
-  {% for name, about in products.items() %}
+  {% for name, (kind, about) in products.items() %}
   <tr><td><a href="/products/{{ name }}"><b>{{ name }}</b></a></td><td>{{ about }}</td>
-      <td>{{ caps.get(name) or "From the order" }}</td></tr>
+      <td>{{ caps.get(name) or "From the order" }}</td>
+      <td><form method="post" action="/products/{{ name }}/delete" onsubmit="return confirm('Delete {{ name }}?')"><button type="submit">Delete</button></form></td></tr>
   {% endfor %}
   </tbody></table></div></div>
+<div class="card"><h3>Add product</h3><div class="pad">
+  <form method="post" action="/products">
+    <input name="name" placeholder="Product name" maxlength="40" required>
+    <select name="type">{% for t in types %}<option value="{{ t }}">Behaves like {{ t }}</option>{% endfor %}</select>
+    <button class="push" type="submit">Add product</button>
+  </form></div></div>
 """
 
 PRODUCT_BODY = """
@@ -389,10 +396,10 @@ PRODUCT_BODY = """
     Leave empty to use the cap on the order.<br><br>
     <input name="frequency_cap" type="number" min="1" step="1" value="{{ cap or '' }}" placeholder="e.g. 5"></div></div>
 <div class="card"><h3>Audience targeting</h3>
-  <div class="pad">{% if product == "Standard" %}Applied to every publisher line item. Leave empty for no audience targeting.
+  <div class="pad">{% if ptype == "Standard" %}Applied to every publisher line item. Leave empty for no audience targeting.
     {% else %}Applied to the _WithAudience line item only. Leave empty to use the audience on the order.{% endif %}<br><br>
     <input name="audience" size="50" maxlength="200" value="{{ audience or '' }}" placeholder="e.g. Adults 25-54, sports fans"></div></div>
-{% if product == "Standard" %}
+{% if ptype == "Standard" %}
 <div class="card"><h3>Publishers</h3>
   <div class="pad">Leave every Share % empty for an equal split, or fill all active ones so they total 100.
     Leave CPM empty to use the order CPM.</div>
@@ -414,7 +421,7 @@ PRODUCT_BODY = """
     </tbody></table></div>
 </div>
 {% else %}
-<div class="card"><h3>OpenExchange</h3><div class="table-wrap"><table>
+<div class="card"><h3>Line items</h3><div class="table-wrap"><table>
   <thead><tr><th>Line item</th><th class="num">Share of the campaign</th><th>Audience targeting</th><th>Frequency cap</th></tr></thead>
   <tbody>
     <tr><td>_NoAudience</td><td class="num">50%</td><td>None</td><td>Same on both line items</td></tr>
@@ -573,7 +580,7 @@ def _optional_number(text, label, maximum=None):
     return value
 
 
-PRODUCTS = {
+TYPES = {
     "OpenExchange": "2 line items, 50/50: without and with audience",
     "Standard": "1 line item per active publisher",
 }
@@ -623,30 +630,60 @@ def _read_publisher_form(form):
 def products_page():
     conn = oms_db.connect()
     caps = dict(conn.execute("SELECT product, frequency_cap FROM product_settings").fetchall())
+    products = {n: (t, TYPES[t]) for n, t in oms_db.product_types(conn).items()}
     return page(PRODUCTS_BODY, nav="prod", page_title="Products", crumbs=[("Products", None)],
-                products=PRODUCTS, caps=caps)
+                products=products, caps=caps, types=TYPES)
+
+
+@app.post("/products")
+def add_product():
+    name = request.form.get("name", "").strip()
+    kind = request.form.get("type")
+    conn = oms_db.connect()
+    if not name.isalnum() or kind not in TYPES:
+        return _redirect_back("/products", "Not added. Use letters and numbers only, without spaces", "err")
+    if name.lower() in {n.lower() for n in oms_db.product_types(conn)}:
+        return _redirect_back("/products", f"Not added. {name} already exists", "err")
+    with conn:
+        conn.execute("INSERT INTO products (name, type) VALUES (?, ?)", (name, kind))
+    oms_db.log_event(conn, None, "PRODUCT_ADDED", f"{name} ({kind})")
+    return _redirect_back(f"/products/{name}", f"{name} added", "ok")
+
+
+@app.post("/products/<product>/delete")
+def delete_product(product):
+    conn = oms_db.connect()
+    if product not in oms_db.product_types(conn):
+        return redirect("/products")
+    with conn:
+        for table, column in (("publishers", "product"), ("product_settings", "product"), ("products", "name")):
+            conn.execute(f"DELETE FROM {table} WHERE {column} = ?", (product,))
+    oms_db.log_event(conn, None, "PRODUCT_DELETED", product)
+    return _redirect_back("/products", f"{product} deleted", "ok")
 
 
 @app.get("/products/<product>")
 def product_page(product):
-    if product not in PRODUCTS:
+    if product not in oms_db.product_types(oms_db.connect()):
         return page(NOT_FOUND_BODY, nav="prod", what="Product", page_title="Not found", status=404)
     conn = oms_db.connect()
-    publishers = conn.execute("SELECT * FROM publishers ORDER BY sort_order").fetchall()
+    publishers = conn.execute("SELECT * FROM publishers WHERE product = ? ORDER BY sort_order", (product,)).fetchall()
+    kind = oms_db.product_types(conn)[product]
     row = conn.execute("SELECT frequency_cap, audience FROM product_settings WHERE product = ?", (product,)).fetchone()
     return page(PRODUCT_BODY, nav="prod", page_title=product,
                 crumbs=[("Products", "/products"), (product, None)], product=product,
-                about=PRODUCTS[product], cap=row[0] if row else None, audience=row[1] if row else None, publishers=publishers)
+                about=TYPES[kind], ptype=kind, cap=row[0] if row else None, audience=row[1] if row else None, publishers=publishers)
 
 
 @app.post("/products/<product>")
 def save_product(product):
-    if product not in PRODUCTS:
+    if product not in oms_db.product_types(oms_db.connect()):
         return redirect("/products")
     here = f"/products/{product}"
     try:
         cap = _read_frequency_cap(request.form.get("frequency_cap"))
-        rows = _read_publisher_form(request.form) if product == "Standard" else []
+        kind = oms_db.product_types(oms_db.connect())[product]
+        rows = _read_publisher_form(request.form) if kind == "Standard" else []
     except ValueError as err:
         return _redirect_back(here, f"Not saved. {err}", "err")
     conn = oms_db.connect()
@@ -655,11 +692,11 @@ def save_product(product):
                      (product, cap, request.form.get("audience", "").strip() or None))
         for position, (name, deal, pct, cpm, is_active) in enumerate(rows, start=1):
             conn.execute(
-                """INSERT INTO publishers (name, deal_id, active, sort_order, pct, cpm)
-                   VALUES (?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(name) DO UPDATE SET deal_id = excluded.deal_id,
+                """INSERT INTO publishers (product, name, deal_id, active, sort_order, pct, cpm)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(product, name) DO UPDATE SET deal_id = excluded.deal_id,
                        active = excluded.active, pct = excluded.pct, cpm = excluded.cpm""",
-                (name, deal, int(is_active), position, pct, cpm))
+                (product, name, deal, int(is_active), position, pct, cpm))
     oms_db.log_event(conn, None, "PRODUCT_SAVED", f"{product} saved, frequency cap {cap or 'from order'}")
     return _redirect_back(here, f"{product} saved", "ok")
 

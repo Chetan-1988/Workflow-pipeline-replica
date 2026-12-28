@@ -50,12 +50,19 @@ CREATE TABLE IF NOT EXISTS order_media (
 );
 
 CREATE TABLE IF NOT EXISTS publishers (
-    name       TEXT PRIMARY KEY,
+    product    TEXT NOT NULL DEFAULT 'Standard',
+    name       TEXT NOT NULL,
     deal_id    TEXT NOT NULL,
     active     INTEGER NOT NULL DEFAULT 1,
     sort_order INTEGER NOT NULL,
     pct        REAL,
-    cpm        REAL
+    cpm        REAL,
+    PRIMARY KEY (product, name)
+);
+
+CREATE TABLE IF NOT EXISTS products (
+    name TEXT PRIMARY KEY,
+    type TEXT NOT NULL  -- 'Standard' or 'OpenExchange'
 );
 
 CREATE TABLE IF NOT EXISTS product_settings (
@@ -156,6 +163,33 @@ def _add_audience_column(conn):
             conn.execute("ALTER TABLE product_settings ADD COLUMN audience TEXT")
 
 
+def _add_publisher_product(conn):
+    """Older databases had one publisher list; it becomes Standard's list."""
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(publishers)")]
+    if "product" not in columns:
+        create = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS publishers"):]
+        create = create[:create.index(");") + 2]
+        conn.executescript(
+            "BEGIN; ALTER TABLE publishers RENAME TO publishers_old;" + create +
+            "INSERT INTO publishers (name, deal_id, active, sort_order, pct, cpm) "
+            "SELECT name, deal_id, active, sort_order, pct, cpm FROM publishers_old;"
+            "DROP TABLE publishers_old; COMMIT;")
+
+
+def _seed_products(conn):
+    """First time only, so a deleted product or publisher stays deleted."""
+    if conn.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0:
+        _seed_publishers(conn)
+        with conn:
+            conn.executemany("INSERT INTO products (name, type) VALUES (?, ?)",
+                             [("OpenExchange", "OpenExchange"), ("Standard", "Standard")])
+
+
+def product_types(conn):
+    """{product name: type}"""
+    return dict(conn.execute("SELECT name, type FROM products ORDER BY rowid").fetchall())
+
+
 def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
@@ -188,7 +222,8 @@ def connect(db_path=None):
     conn.executescript(SCHEMA)
     _add_publisher_columns(conn)
     _add_audience_column(conn)
-    _seed_publishers(conn)
+    _add_publisher_product(conn)
+    _seed_products(conn)
     return conn
 
 

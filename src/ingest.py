@@ -43,7 +43,7 @@ def order_from_json(data, position):
 def ingest_orders(conn, orders, source_file=""):
     """Validate, save and create line items for a list of orders.
     A bad order never stops the good ones."""
-    valid, errors = validate_orders(orders)
+    valid, errors = validate_orders(orders, set(oms_db.product_types(conn)))
 
     rejected = {}
     for e in errors:
