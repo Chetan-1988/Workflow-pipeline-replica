@@ -53,7 +53,9 @@ CREATE TABLE IF NOT EXISTS publishers (
     name       TEXT PRIMARY KEY,
     deal_id    TEXT NOT NULL,
     active     INTEGER NOT NULL DEFAULT 1,
-    sort_order INTEGER NOT NULL
+    sort_order INTEGER NOT NULL,
+    pct        REAL,
+    cpm        REAL
 );
 
 CREATE TABLE IF NOT EXISTS campaigns (
@@ -131,6 +133,16 @@ def _seed_publishers(conn):
                 )
 
 
+def _add_publisher_columns(conn):
+    """Add pct and cpm to a database made before the Products page.
+    Empty pct means equal split; empty cpm means use the order CPM."""
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(publishers)")]
+    for column in ("pct", "cpm"):
+        if column not in columns:
+            with conn:
+                conn.execute(f"ALTER TABLE publishers ADD COLUMN {column} REAL")
+
+
 def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
@@ -161,6 +173,7 @@ def connect(db_path=None):
     conn.execute("PRAGMA foreign_keys = ON")
     _check_schema(conn, path)
     conn.executescript(SCHEMA)
+    _add_publisher_columns(conn)
     _seed_publishers(conn)
     return conn
 
