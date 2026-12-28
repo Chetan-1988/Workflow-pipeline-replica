@@ -395,7 +395,7 @@ PRODUCT_BODY = """
 {% if product == "Standard" %}
 <div class="card"><h3>Publishers</h3>
   <div class="pad">Leave every Share % empty for an equal split, or fill all active ones so they total 100.
-    Leave CPM empty to use the order CPM. <b>Share % and CPM are used in the calculation from Part 3.</b></div>
+    Leave CPM empty to use the order CPM.</div>
   <div class="table-wrap"><table>
     <thead><tr><th>Publisher</th><th>Deal ID</th><th>Share %</th><th>CPM (USD)</th><th>Active</th></tr></thead>
     <tbody>

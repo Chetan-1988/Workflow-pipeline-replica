@@ -69,22 +69,31 @@ def build_campaigns(order, media_rows, publishers):
         elif m["product"] == "Standard":
             if not publishers:
                 raise LineItemError("Standard product needs at least one active publisher, but none are set up")
-            for pub, imps in zip(publishers, _split_equal(m_imps, len(publishers))):
+            if publishers[0]["pct"] is None:
+                splits = _split_equal(m_imps, len(publishers))
+            else:  # the Share % set on the Products page
+                splits = _allocate_media(m_imps, [p["pct"] / 100 for p in publishers])
+            for pub, imps in zip(publishers, splits):
                 campaign["line_items"].append({
                     "name": f"{base}_{pub['name']}", "media_type": m["media_type"], "product": m["product"],
                     "variant": "Publisher", "publisher": pub["name"], "deal_id": pub["deal_id"],
                     "audience_targeting": None,
                     "impressions": imps,
+                    "cpm": pub["cpm"],
                 })
         else:
             raise LineItemError(f"Unknown product '{m['product']}'")
         campaigns.append(campaign)
 
     all_items = [item for c in campaigns for item in c["line_items"]]
+    # A line item uses its publisher's CPM if one is set, else the order CPM
+    custom = any(item.get("cpm") not in (None, order["cpm"]) for item in all_items)
     running = Decimal("0")
     for index, item in enumerate(all_items):
-        if index < len(all_items) - 1:
-            budget = _money(Decimal(item["impressions"]) / 1000 * cpm)
+        item_cpm = Decimal(str(item["cpm"])) if item.get("cpm") else cpm
+        item["custom_total"] = custom
+        if custom or index < len(all_items) - 1:
+            budget = _money(Decimal(item["impressions"]) / 1000 * item_cpm)
             running += budget
         else:
             budget = total_budget - running      # leftover cents go to the last one
@@ -107,7 +116,8 @@ def check_totals(order, campaigns):
         raise LineItemError("No campaigns or line items were produced")
     if sum(i["impressions"] for i in items) != order["total_impressions"]:
         raise LineItemError("Line item impressions do not add up to the order total")
-    if sum(i["budget"] for i in items) != _money(str(order["total_budget"])):
+    custom = any(i["custom_total"] for i in items)
+    if not custom and sum(i["budget"] for i in items) != _money(str(order["total_budget"])):
         raise LineItemError("Line item budgets do not add up to the order total")
     names = [c["name"] for c in campaigns] + [i["name"] for i in items]
     if len(set(names)) != len(names):
@@ -133,7 +143,7 @@ def create_line_items(conn, order_id):
         "SELECT media_type, product, pct FROM order_media WHERE order_id = ? ORDER BY rowid", (order_id,)
     ).fetchall()
     publishers = conn.execute(
-        "SELECT name, deal_id FROM publishers WHERE active = 1 ORDER BY sort_order"
+        "SELECT name, deal_id, pct, cpm FROM publishers WHERE active = 1 ORDER BY sort_order"
     ).fetchall()
 
     try:
@@ -173,7 +183,8 @@ def create_line_items(conn, order_id):
                          it["impressions"], float(it["budget"]), it["daily_impressions"],
                          float(it["daily_budget"]), it["flight_start"], it["flight_end"], oms_db._now()),
                     )
-            conn.execute("UPDATE orders SET status = 'LINE_ITEMS_CREATED' WHERE order_id = ?", (order_id,))
+            conn.execute("UPDATE orders SET status = 'LINE_ITEMS_CREATED', total_budget = ? WHERE order_id = ?",
+                         (float(sum(c["budget"] for c in campaigns)), order_id))
             conn.execute(
                 "INSERT INTO audit_log (logged_at, order_id, event, detail) VALUES (?, ?, ?, ?)",
                 (oms_db._now(), order_id, "LINE_ITEMS_CREATED",
